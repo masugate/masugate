@@ -722,7 +722,11 @@
         "value": {},
         "scope": {"type": "string", "minLength": 1},
         "version": {"type": "integer", "minimum": 0},
-        "latency_ms": {"type": "number", "minimum": 0}
+        "latency_ms": {"type": "number", "minimum": 0},
+        "evidence": {
+          "type": "object",
+          "description": "Optional provider-owned replay evidence retained by the generic view ABI."
+        }
       }
     },
     "certified_input": {

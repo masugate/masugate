@@ -422,6 +422,25 @@ def test_audit_schema_rejects_removed_legacy_authorization_evidence() -> None:
         _validator("audit.schema.json").validate(audit)
 
 
+def test_audit_schema_accepts_optional_provider_view_replay_evidence() -> None:
+    audit = _load(EXAMPLE_DIR / "audit.json")
+    reads = cast(list[object], audit["view_reads"])
+    read = cast(dict[str, object], reads[0])
+    read["evidence"] = {
+        "provider_id": "event-history",
+        "query_spec": "transfer-attempt-count-v1",
+        "evaluation_anchor": "2026-08-25T16:00:00+00:00",
+        "event_cutoff": 42,
+    }
+
+    validator = _validator("audit.schema.json")
+    validator.validate(audit)
+
+    read["evidence"] = []
+    with pytest.raises(jsonschema.ValidationError):
+        validator.validate(audit)
+
+
 @pytest.mark.parametrize(
     "status",
     ["committed", "denied", "pending", "in_progress", "outcome_unknown"],

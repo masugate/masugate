@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -46,17 +46,23 @@ from masugate.model import (
     CertifiedInputStability,
     DecisionEffect,
     JsonValue,
+    MasuGateMode,
     OperationMetrics,
     OperationResult,
     OperationStatus,
     PendingOperation,
     PendingResolutionPlan,
     PolicyDecision,
-    MasuGateMode,
     TypeName,
+    request_binding_digest,
 )
 from masugate.policy import AsyncPolicyRuntime
 from masugate.principals import PrincipalRegistry, UnknownPrincipalError
+from masugate.provider_assembly import (
+    GovernanceLifecycleRecorder,
+    LifecycleRecord,
+    LifecycleSlot,
+)
 from masugate.resources.base import (
     AdmissionCertifier,
     AuthorizationEvaluationCertifier,
@@ -67,6 +73,8 @@ from masugate.resources.base import (
     ScopeHoldResource,
     encode_idempotency_scope,
 )
+
+_EMPTY_SCOPES: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -107,6 +115,7 @@ class AsyncGovernedCoordinator:
         mode: MasuGateMode = MasuGateMode.TRANSACTION,
         action_modes: Mapping[str, MasuGateMode] | None = None,
         max_retries: int = 3,
+        lifecycle_recorders: Sequence[GovernanceLifecycleRecorder] = (),
     ) -> None:
         # Every product mode is governed, so the certified clock is mandatory:
         # without it the caller's timestamp would anchor policy windows.
@@ -121,9 +130,7 @@ class AsyncGovernedCoordinator:
             raise ValueError(
                 f"action_modes names actions without deployed policies: {sorted(unknown_actions)}"
             )
-        if any(
-            type(selected) is not MasuGateMode for selected in configured_action_modes.values()
-        ):
+        if any(type(selected) is not MasuGateMode for selected in configured_action_modes.values()):
             raise TypeError("action_modes values must be MasuGateMode values")
         selected_modes = {
             action: configured_action_modes.get(action, mode) for action in policies_by_action
@@ -281,6 +288,39 @@ class AsyncGovernedCoordinator:
         self._reservation_certificates = MappingProxyType(reservation_certificates)
         self._reservation_capabilities = MappingProxyType(reservation_capabilities)
         self._max_retries = max_retries
+        supplied_recorders = tuple(lifecycle_recorders)
+        if any(
+            type(recorder) is not GovernanceLifecycleRecorder for recorder in supplied_recorders
+        ):
+            raise TypeError(
+                "lifecycle_recorders must contain GovernanceLifecycleRecorder contracts"
+            )
+        ordered_recorders = tuple(
+            sorted(supplied_recorders, key=lambda recorder: recorder.recorder_id)
+        )
+        seen_recorder_ids: set[str] = set()
+        for recorder in ordered_recorders:
+            if recorder.recorder_id in seen_recorder_ids:
+                raise ContractError(f"duplicate lifecycle recorder id: {recorder.recorder_id}")
+            seen_recorder_ids.add(recorder.recorder_id)
+            if recorder.resource is not resource:
+                raise ResourceError(
+                    f"lifecycle recorder {recorder.recorder_id!r} must use the coordinator's "
+                    "exact governed resource"
+                )
+            scoped_hold_actions = frozenset(
+                action
+                for action in recorder.actions
+                if selected_modes.get(action) is MasuGateMode.SCOPED_HOLD
+            )
+            if scoped_hold_actions:
+                raise ContractError(
+                    f"lifecycle recorder {recorder.recorder_id!r} cannot be composed with "
+                    "MasuGateMode.SCOPED_HOLD for actions "
+                    f"{sorted(scoped_hold_actions)}: protected-admission recording would "
+                    "mutate a held scope before the scope-hold denial gate"
+                )
+        self._lifecycle_recorders = ordered_recorders
 
     async def execute(self, request: ActionRequest) -> OperationResult:
         operation_started = perf_counter()
@@ -372,6 +412,10 @@ class AsyncGovernedCoordinator:
         effect = self._registry.effect(request.action)
         dependency_scopes = self._runtime.dependency_scopes(request)
         effect_scopes = effect.footprint_resolver(request).all_scopes
+        lifecycle_bindings = self._lifecycle_bindings(request)
+        lifecycle_scopes = frozenset(
+            scope for _, recorder_scopes in lifecycle_bindings for scope in recorder_scopes
+        )
         reservation_contract_error: str | None = None
         reservation_scopes: frozenset[str] = frozenset()
         if mode is MasuGateMode.RESERVATION:
@@ -394,6 +438,7 @@ class AsyncGovernedCoordinator:
             dependency_scopes
             | effect_scopes
             | reservation_scopes
+            | lifecycle_scopes
             | {encode_idempotency_scope(request.principal.id, request.idempotency_key)}
         )
 
@@ -405,6 +450,7 @@ class AsyncGovernedCoordinator:
                 result = await self._execute_atomic(
                     request,
                     scopes,
+                    lifecycle_bindings,
                     mode,
                     reservation_contract_error,
                     draft,
@@ -420,6 +466,7 @@ class AsyncGovernedCoordinator:
         self,
         request: ActionRequest,
         scopes: frozenset[str],
+        lifecycle_bindings: tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...],
         mode: MasuGateMode,
         reservation_contract_error: str | None,
         draft: _MetricsDraft,
@@ -440,6 +487,15 @@ class AsyncGovernedCoordinator:
             if existing is not None:
                 result = self._as_replayed(existing)
             else:
+                await self._record_lifecycle(
+                    lifecycle_bindings,
+                    session,
+                    request=request,
+                    slot=LifecycleSlot.PROTECTED_ADMISSION,
+                    transition="admission",
+                    occurred_at=certified_now,
+                    phase=CertificationPhase.ADMISSION,
+                )
                 authorization_evaluations: tuple[AuthorizationEvaluation, ...] = ()
                 if reservation_contract_error is not None:
                     decision = PolicyDecision(
@@ -455,17 +511,39 @@ class AsyncGovernedCoordinator:
                         session,
                         phase=CertificationPhase.ADMISSION,
                         acquired_scopes=scopes,
+                        lifecycle_scopes=frozenset(
+                            scope
+                            for _, recorder_scopes in lifecycle_bindings
+                            for scope in recorder_scopes
+                        ),
                         mode=mode,
                     )
                     if evaluation is not None:
                         authorization_evaluations = (evaluation,)
                     draft.policy_eval_ms += (perf_counter() - policy_started) * 1000
+                evaluation = authorization_evaluations[-1] if authorization_evaluations else None
+                await self._record_lifecycle(
+                    lifecycle_bindings,
+                    session,
+                    request=request,
+                    slot=LifecycleSlot.AUTHORIZATION_DECISION,
+                    transition="authorization-admission",
+                    occurred_at=(
+                        evaluation.evaluated_at
+                        if evaluation is not None
+                        else await self._authorization_clock(session)
+                    ),
+                    phase=CertificationPhase.ADMISSION,
+                    decision=decision,
+                    evaluation=evaluation,
+                )
                 result = await self._finish(
                     request,
                     session,
                     decision,
                     mode,
                     draft,
+                    lifecycle_bindings=lifecycle_bindings,
                     authorization_evaluations=authorization_evaluations,
                 )
         draft.transaction_ms += (perf_counter() - txn_started) * 1000
@@ -481,6 +559,7 @@ class AsyncGovernedCoordinator:
         mode: MasuGateMode,
         draft: _MetricsDraft,
         *,
+        lifecycle_bindings: tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...],
         authorization_evaluations: tuple[AuthorizationEvaluation, ...] = (),
     ) -> OperationResult:
         if decision.effect is DecisionEffect.ESCALATE:
@@ -490,6 +569,7 @@ class AsyncGovernedCoordinator:
                 decision,
                 mode,
                 draft,
+                lifecycle_bindings=lifecycle_bindings,
                 authorization_evaluations=authorization_evaluations,
             )
 
@@ -503,7 +583,11 @@ class AsyncGovernedCoordinator:
             # created observes it and is denied — the frozen check-before-lock
             # TOCTOU (which the frozen in-process RLock masked) is closed here.
             if mode is MasuGateMode.SCOPED_HOLD:
-                held = await self._scope_held(session, request)
+                held = await self._scope_held(
+                    session,
+                    request,
+                    lifecycle_scopes=self._lifecycle_scopes(lifecycle_bindings),
+                )
                 if held:
                     return await self._deny_scope_held(
                         request,
@@ -511,6 +595,7 @@ class AsyncGovernedCoordinator:
                         decision,
                         mode,
                         draft,
+                        lifecycle_bindings=lifecycle_bindings,
                         authorization_evaluations=authorization_evaluations,
                     )
             # MASUGATE_RESERVATION: reserve capacity BEFORE the effect; if the escrow
@@ -532,12 +617,23 @@ class AsyncGovernedCoordinator:
                         decision,
                         mode,
                         draft,
+                        lifecycle_bindings=lifecycle_bindings,
                         authorization_evaluations=authorization_evaluations,
                     )
                 if not await reservations.validate_reservation(session, reservation_id, request):
                     raise ResourceError(
                         "reservation provider did not bind the entitlement to the request"
                     )
+                await self._record_lifecycle(
+                    lifecycle_bindings,
+                    session,
+                    request=request,
+                    slot=LifecycleSlot.RESERVATION_CREATED,
+                    transition="reservation-admission",
+                    occurred_at=await self._authorization_clock(session),
+                    phase=CertificationPhase.ADMISSION,
+                    payload={"reservation_id": reservation_id},
+                )
                 # Consume the held entitlement before exposing the effect. Both
                 # transitions remain in the same provider transaction, so an
                 # effect failure rolls the consume back. This also makes expiry
@@ -549,6 +645,17 @@ class AsyncGovernedCoordinator:
             executed = self._registry.effect(request.action).executor(session, request)
             payload = await executed if inspect.isawaitable(executed) else executed
             draft.effect_exec_ms += (perf_counter() - effect_started) * 1000
+            await self._record_lifecycle(
+                lifecycle_bindings,
+                session,
+                request=request,
+                slot=LifecycleSlot.TRANSACTIONAL_EFFECT,
+                transition="effect-admission",
+                occurred_at=await self._authorization_clock(session),
+                phase=CertificationPhase.ADMISSION,
+                decision=decision,
+                payload=payload,
+            )
         has_reservation_entitlement = (
             mode is MasuGateMode.RESERVATION and reservation_id is not None
         )
@@ -582,6 +689,17 @@ class AsyncGovernedCoordinator:
             authorization_evaluations=authorization_evaluations,
         )
         await self._resource.record_result(session, request, replace(result), mode)
+        await self._record_lifecycle(
+            lifecycle_bindings,
+            session,
+            request=request,
+            slot=LifecycleSlot.TERMINAL_DECISION,
+            transition="terminal-admission",
+            occurred_at=await self._authorization_clock(session),
+            phase=CertificationPhase.ADMISSION,
+            decision=result.decision,
+            result=result,
+        )
         return result
 
     async def _deny_capacity_unavailable(
@@ -592,6 +710,7 @@ class AsyncGovernedCoordinator:
         mode: MasuGateMode,
         draft: _MetricsDraft,
         *,
+        lifecycle_bindings: tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...],
         authorization_evaluations: tuple[AuthorizationEvaluation, ...] = (),
     ) -> OperationResult:
         # The policy allowed, but reservation capacity was unavailable at commit
@@ -618,6 +737,17 @@ class AsyncGovernedCoordinator:
             authorization_evaluations=authorization_evaluations,
         )
         await self._resource.record_result(session, request, replace(result), mode)
+        await self._record_lifecycle(
+            lifecycle_bindings,
+            session,
+            request=request,
+            slot=LifecycleSlot.TERMINAL_DECISION,
+            transition="terminal-admission",
+            occurred_at=await self._authorization_clock(session),
+            phase=CertificationPhase.ADMISSION,
+            decision=result.decision,
+            result=result,
+        )
         return result
 
     async def _deny_scope_held(
@@ -628,6 +758,7 @@ class AsyncGovernedCoordinator:
         mode: MasuGateMode,
         draft: _MetricsDraft,
         *,
+        lifecycle_bindings: tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...],
         authorization_evaluations: tuple[AuthorizationEvaluation, ...] = (),
     ) -> OperationResult:
         # Policy allowed, but a pending op holds this op's scope — deny (do not
@@ -654,6 +785,17 @@ class AsyncGovernedCoordinator:
             authorization_evaluations=authorization_evaluations,
         )
         await self._resource.record_result(session, request, replace(result), mode)
+        await self._record_lifecycle(
+            lifecycle_bindings,
+            session,
+            request=request,
+            slot=LifecycleSlot.TERMINAL_DECISION,
+            transition="terminal-admission",
+            occurred_at=await self._authorization_clock(session),
+            phase=CertificationPhase.ADMISSION,
+            decision=result.decision,
+            result=result,
+        )
         return result
 
     async def _record_pending(
@@ -664,6 +806,7 @@ class AsyncGovernedCoordinator:
         mode: MasuGateMode,
         draft: _MetricsDraft,
         *,
+        lifecycle_bindings: tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...],
         authorization_evaluations: tuple[AuthorizationEvaluation, ...] = (),
     ) -> OperationResult:
         # Pending state is durable and created inside the same locked
@@ -686,12 +829,23 @@ class AsyncGovernedCoordinator:
                     decision,
                     mode,
                     draft,
+                    lifecycle_bindings=lifecycle_bindings,
                     authorization_evaluations=authorization_evaluations,
                 )
             if not await self._resource.validate_reservation(session, reservation_id, request):
                 raise ResourceError(
                     "reservation provider did not bind the entitlement to the request"
                 )
+            await self._record_lifecycle(
+                lifecycle_bindings,
+                session,
+                request=request,
+                slot=LifecycleSlot.RESERVATION_CREATED,
+                transition="reservation-admission",
+                occurred_at=await self._authorization_clock(session),
+                phase=CertificationPhase.ADMISSION,
+                payload={"reservation_id": reservation_id},
+            )
         plan = self._resolution_plan(mode)
         certificate_digest = (
             self._reservation_certificates.get(request.action)
@@ -729,17 +883,46 @@ class AsyncGovernedCoordinator:
         if mode is MasuGateMode.SCOPED_HOLD:
             assert isinstance(self._resource, ScopeHoldResource)  # __init__-enforced
             await self._resource.create_scope_holds(
-                session, request.operation_id, self._hold_scopes(request)
+                session,
+                request.operation_id,
+                self._hold_scopes(
+                    request,
+                    lifecycle_scopes=self._lifecycle_scopes(lifecycle_bindings),
+                ),
             )
+        await self._record_lifecycle(
+            lifecycle_bindings,
+            session,
+            request=request,
+            slot=LifecycleSlot.PENDING_CREATED,
+            transition="pending-admission",
+            occurred_at=await self._authorization_clock(session),
+            phase=CertificationPhase.ADMISSION,
+            decision=decision,
+            result=result,
+        )
         return result
 
-    def _hold_scopes(self, request: ActionRequest) -> frozenset[str]:
+    def _hold_scopes(
+        self,
+        request: ActionRequest,
+        *,
+        lifecycle_scopes: frozenset[str] = _EMPTY_SCOPES,
+    ) -> frozenset[str]:
         effect = self._registry.effect(request.action)
         return frozenset(
-            self._runtime.dependency_scopes(request) | effect.footprint_resolver(request).all_scopes
+            self._runtime.dependency_scopes(request)
+            | effect.footprint_resolver(request).all_scopes
+            | lifecycle_scopes
         )
 
-    async def _scope_held(self, session: ResourceSession, request: ActionRequest) -> bool:
+    async def _scope_held(
+        self,
+        session: ResourceSession,
+        request: ActionRequest,
+        *,
+        lifecycle_scopes: frozenset[str] = _EMPTY_SCOPES,
+    ) -> bool:
         """Whether a different pending op holds one of this op's scopes.
 
         The CORRECT (default) implementation checks INSIDE the advisory-locked
@@ -750,9 +933,17 @@ class AsyncGovernedCoordinator:
         reopens the TOCTOU under a genuine race.
         """
         assert isinstance(self._resource, ScopeHoldResource)  # __init__-enforced
-        return await self._resource.has_active_scope_hold(session, self._hold_scopes(request))
+        return await self._resource.has_active_scope_hold(
+            session,
+            self._hold_scopes(request, lifecycle_scopes=lifecycle_scopes),
+        )
 
-    def _resolution_scopes(self, pending: PendingOperation) -> frozenset[str]:
+    def _resolution_scopes(
+        self,
+        pending: PendingOperation,
+        *,
+        lifecycle_scopes: frozenset[str] = _EMPTY_SCOPES,
+    ) -> frozenset[str]:
         """Current scopes plus the pending decision's durable original reads.
 
         Removing a policy or contract is certificate drift. Resolution still
@@ -763,7 +954,13 @@ class AsyncGovernedCoordinator:
 
         scopes = {read.scope for read in pending.decision.reads}
         with suppress(ContractError, PolicyEvaluationError):
-            scopes.update(self._hold_scopes(pending.request))
+            scopes.update(
+                self._hold_scopes(
+                    pending.request,
+                    lifecycle_scopes=lifecycle_scopes,
+                )
+            )
+        scopes.update(lifecycle_scopes)
         return frozenset(scopes)
 
     async def resolve_pending(
@@ -830,6 +1027,12 @@ class AsyncGovernedCoordinator:
         if pending is None:
             raise ResourceError(f"unknown pending operation: {pending_id}")
 
+        # The human judgment is about the immutable request retained when the
+        # operation became pending. Keep that subject separate from the
+        # refreshed principal used for policy revalidation. In particular, a
+        # provider-owned request-bound approval must not be silently rebound to
+        # newly certified attributes while the reviewer is deciding.
+        reviewed_request = pending.request
         try:
             current_principal = self._principals.resolve(pending.request.principal)
         except UnknownPrincipalError:
@@ -846,8 +1049,10 @@ class AsyncGovernedCoordinator:
                 ),
             )
 
+        lifecycle_bindings = self._lifecycle_bindings(reviewed_request)
+        lifecycle_scopes = self._lifecycle_scopes(lifecycle_bindings)
         scopes = frozenset(
-            self._resolution_scopes(pending)
+            self._resolution_scopes(pending, lifecycle_scopes=lifecycle_scopes)
             | {
                 encode_idempotency_scope(
                     pending.request.principal.id,
@@ -861,14 +1066,36 @@ class AsyncGovernedCoordinator:
             await self._acquire_resource_locks(session, scopes, draft)
             assert isinstance(self._resource, AdmissionCertifier)
             certifier = cast(AdmissionCertifier, self._resource)
-            await certifier.certify_admission(session)
+            resolution_at = await certifier.certify_admission(session)
 
             current = await self._resource.load_pending_operation(session, pending_id)
             if current is None:
-                existing = await self._resource.load_result(session, pending.request)
+                # Another resolver may have terminalized the pending row after
+                # the read-only lookup above. Replay by the immutable pending
+                # identity instead of validating against principal attributes
+                # refreshed outside this transaction.
+                existing = await self._resource.load_resolved_pending_result(
+                    session,
+                    pending_id,
+                )
                 if existing is None:
                     raise ResourceError(f"pending operation disappeared: {pending_id}")
                 return self._attach_metrics(self._as_replayed(existing), draft, operation_started)
+
+            await self._record_lifecycle(
+                lifecycle_bindings,
+                session,
+                request=reviewed_request,
+                slot=LifecycleSlot.REVIEW_RESOLUTION,
+                transition="review-resolution",
+                occurred_at=resolution_at,
+                phase=CertificationPhase.RESOLUTION,
+                payload={
+                    "approved": approved,
+                    "evidence": deepcopy(evidence),
+                    "pending_id": pending_id,
+                },
+            )
 
             if current.integrity_error is not None:
                 terminal = await self._deny_pending_record_invalid(
@@ -894,15 +1121,31 @@ class AsyncGovernedCoordinator:
                             attributes=dict(current_principal.attributes),
                         ),
                     )
-                    terminal = await self._resolve_in_session(
-                        session,
-                        current,
-                        approved,
-                        evidence,
-                        draft,
-                        current_request=terminal_request,
-                        acquired_scopes=scopes,
-                    )
+                    if request_binding_digest(terminal_request) != request_binding_digest(
+                        current.request
+                    ):
+                        terminal = await self._deny_pending_basis_invalid(
+                            session,
+                            current,
+                            "certified principal attributes changed after review began",
+                            draft,
+                        )
+                        # The durable denial and its lifecycle event remain
+                        # bound to the immutable request that was actually
+                        # reviewed. Refreshed attributes are evidence of drift,
+                        # not a new approval subject.
+                        terminal_request = current.request
+                    else:
+                        terminal = await self._resolve_in_session(
+                            session,
+                            current,
+                            approved,
+                            evidence,
+                            draft,
+                            current_request=terminal_request,
+                            acquired_scopes=scopes,
+                            lifecycle_bindings=lifecycle_bindings,
+                        )
             terminal = replace(
                 terminal,
                 resolution_evidence={
@@ -939,6 +1182,18 @@ class AsyncGovernedCoordinator:
                 durable_terminal,
                 current.mode,
             )
+            await self._record_lifecycle(
+                lifecycle_bindings,
+                session,
+                request=terminal_request,
+                slot=LifecycleSlot.TERMINAL_DECISION,
+                transition="terminal-resolution",
+                occurred_at=await self._authorization_clock(session),
+                phase=CertificationPhase.RESOLUTION,
+                decision=terminal.decision,
+                result=terminal,
+                payload={"approved": approved, "pending_id": pending_id},
+            )
         draft.transaction_ms += (perf_counter() - txn_started) * 1000
         return self._attach_metrics(terminal, draft, operation_started)
 
@@ -952,6 +1207,7 @@ class AsyncGovernedCoordinator:
         *,
         current_request: ActionRequest | None = None,
         acquired_scopes: frozenset[str],
+        lifecycle_bindings: tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...],
     ) -> OperationResult:
         resolution_request = current_request or pending.request
         authorization_evaluations = pending.authorization_evaluations
@@ -1019,6 +1275,7 @@ class AsyncGovernedCoordinator:
                 session,
                 phase=CertificationPhase.RESOLUTION,
                 acquired_scopes=acquired_scopes,
+                lifecycle_scopes=self._lifecycle_scopes(lifecycle_bindings),
                 mode=pending.mode,
             )
             if evaluation is not None:
@@ -1027,6 +1284,21 @@ class AsyncGovernedCoordinator:
                     evaluation,
                 )
             draft.policy_eval_ms += (perf_counter() - policy_started) * 1000
+            await self._record_lifecycle(
+                lifecycle_bindings,
+                session,
+                request=resolution_request,
+                slot=LifecycleSlot.AUTHORIZATION_DECISION,
+                transition="authorization-resolution",
+                occurred_at=(
+                    evaluation.evaluated_at
+                    if evaluation is not None
+                    else await self._authorization_clock(session)
+                ),
+                phase=CertificationPhase.RESOLUTION,
+                decision=decision,
+                evaluation=evaluation,
+            )
             if decision.effect is DecisionEffect.DENY:
                 if decision.policy_id == "certification":
                     terminal_decision = decision
@@ -1111,6 +1383,17 @@ class AsyncGovernedCoordinator:
         )
         payload = await executed if inspect.isawaitable(executed) else executed
         draft.effect_exec_ms += (perf_counter() - effect_started) * 1000
+        await self._record_lifecycle(
+            lifecycle_bindings,
+            session,
+            request=resolution_request,
+            slot=LifecycleSlot.TRANSACTIONAL_EFFECT,
+            transition="effect-resolution",
+            occurred_at=await self._authorization_clock(session),
+            phase=CertificationPhase.RESOLUTION,
+            decision=terminal_decision,
+            payload=payload,
+        )
         return OperationResult(
             operation_id=pending.request.operation_id,
             decision=terminal_decision,
@@ -1383,6 +1666,7 @@ class AsyncGovernedCoordinator:
         *,
         phase: CertificationPhase,
         acquired_scopes: frozenset[str],
+        lifecycle_scopes: frozenset[str],
         mode: MasuGateMode,
     ) -> tuple[ActionRequest, PolicyDecision, AuthorizationEvaluation | None]:
         """Resolve server facts and record one complete protected evaluation.
@@ -1450,7 +1734,9 @@ class AsyncGovernedCoordinator:
                 None,
             )
 
-        required_scopes = set(self._hold_scopes(certified_request))
+        required_scopes = set(
+            self._hold_scopes(certified_request, lifecycle_scopes=lifecycle_scopes)
+        )
         if mode is MasuGateMode.RESERVATION:
             assert isinstance(self._resource, ReservationResource)
             required_scopes.update(self._resource.reservation_scopes(certified_request))
@@ -1533,6 +1819,75 @@ class AsyncGovernedCoordinator:
         if isinstance(self._resource, PendingOperationResource):
             return await self._resource.load_pending_result(session, request)
         return None
+
+    def _lifecycle_bindings(
+        self,
+        request: ActionRequest,
+    ) -> tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...]:
+        """Resolve every recorder scope once, before opening the transaction."""
+
+        bindings: list[tuple[GovernanceLifecycleRecorder, frozenset[str]]] = []
+        for recorder in self._lifecycle_recorders:
+            if request.action not in recorder.actions:
+                continue
+            scopes = recorder.write_scopes(request)
+            if not scopes:
+                raise ContractError(
+                    f"lifecycle recorder {recorder.recorder_id!r} returned no write scopes "
+                    f"for declared action {request.action!r}"
+                )
+            bindings.append((recorder, scopes))
+        return tuple(bindings)
+
+    @staticmethod
+    def _lifecycle_scopes(
+        bindings: tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...],
+    ) -> frozenset[str]:
+        return frozenset(scope for _, recorder_scopes in bindings for scope in recorder_scopes)
+
+    @staticmethod
+    def _lifecycle_transition_id(request: ActionRequest, transition: str) -> str:
+        encoded = json.dumps(
+            [request.operation_id, transition],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return f"lifecycle:{hashlib.sha256(encoded).hexdigest()}"
+
+    async def _record_lifecycle(
+        self,
+        bindings: tuple[tuple[GovernanceLifecycleRecorder, frozenset[str]], ...],
+        session: ResourceSession,
+        *,
+        request: ActionRequest,
+        slot: LifecycleSlot,
+        transition: str,
+        occurred_at: datetime,
+        phase: CertificationPhase | None = None,
+        decision: PolicyDecision | None = None,
+        result: OperationResult | None = None,
+        evaluation: AuthorizationEvaluation | None = None,
+        payload: Mapping[str, JsonValue] | None = None,
+    ) -> None:
+        """Invoke every recorder through the exact active resource session."""
+
+        transition_id = self._lifecycle_transition_id(request, transition)
+        for recorder, write_scopes in bindings:
+            record = LifecycleRecord(
+                transition_id=transition_id,
+                slot=slot,
+                request=request,
+                occurred_at=occurred_at,
+                write_scopes=write_scopes,
+                phase=phase,
+                decision=decision,
+                result=result,
+                evaluation=evaluation,
+                payload=payload or {},
+            )
+            written = recorder.writer(session, record)
+            if inspect.isawaitable(written):
+                await written
 
     async def _acquire_resource_locks(
         self,

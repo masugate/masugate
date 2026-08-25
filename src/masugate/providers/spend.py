@@ -30,6 +30,7 @@ from collections.abc import (
     Mapping,
 )
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, contextmanager
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -399,6 +400,11 @@ def _decision_payload(decision: PolicyDecision) -> dict[str, JsonValue]:
         "reads": [
             {
                 "arguments": [_scalar_payload(argument) for argument in read.arguments],
+                **(
+                    {"evidence": deepcopy(dict(read.evidence))}
+                    if read.evidence
+                    else {}
+                ),
                 "function": read.function,
                 "latency_ms": read.latency_ms,
                 "scope": read.scope,
@@ -430,6 +436,7 @@ def _decision_from_payload(payload: Mapping[str, JsonValue]) -> PolicyDecision:
                     scope=cast(str, read["scope"]),
                     version=cast(int, read["version"]),
                     latency_ms=float(cast(float | int, read["latency_ms"])),
+                    evidence=cast(dict[str, JsonValue], read.get("evidence", {})),
                 )
             )
         provenance: list[PolicyProvenance] = []

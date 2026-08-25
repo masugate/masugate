@@ -1,0 +1,43 @@
+name: Enhancement or design proposal
+description: Propose a bounded feature, provider, protocol, or design change.
+title: "[Design]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for focused, credential-free design work. Do not include
+        private data, live-service identifiers, or security vulnerabilities.
+        Report vulnerabilities privately at masugate.governance@gmail.com.
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Intended outcome
+      description: Describe the concrete user or operator outcome, not only an implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: boundaries
+    attributes:
+      label: Trust and consistency boundaries
+      description: Identify authoritative inputs, state owners, coordination domains, and failure behavior.
+      placeholder: |
+        Authoritative source:
+        Protected state or scopes:
+        Atomicity/ordering requirement:
+        Fail-closed behavior:
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and release impact
+      description: State whether this changes public contracts, evidence, claims, schemas, or release controls.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance gates
+      description: List adversarial tests and evidence required before the feature is described as supported.
+    validations:
+      required: true

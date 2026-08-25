@@ -509,6 +509,36 @@ def test_observable_reservation_is_a_separate_transition() -> None:
     assert check_pss_exhaustively(history).pss
 
 
+def test_policy_visible_history_append_is_a_separate_causal_transition() -> None:
+    attempt = Operation(
+        op_id="transfer:history-attempt",
+        begin_ns=0,
+        commit_ns=5,
+        committed=True,
+        effect_reads=(ScopeAccess("history:attempts:research", 0),),
+        effect_writes=(ScopeAccess("history:attempts:research", 1),),
+        causal_operation_id="transfer",
+        transition_kind="coordination-history-event",
+    )
+    denial = Operation(
+        op_id="transfer:terminal",
+        begin_ns=5,
+        commit_ns=10,
+        committed=False,
+        policy_reads=(ScopeAccess("history:attempts:research", 1, 5),),
+        decision="deny",
+        causal_operation_id="transfer",
+        transition_kind="terminal-denial",
+    )
+
+    history = History((attempt, denial))
+
+    verdict = check_pss(history)
+    assert verdict.pss, verdict.reason
+    assert verdict.serial_order == ("transfer:history-attempt", "transfer:terminal")
+    assert check_pss_exhaustively(history).pss
+
+
 def test_provider_decision_validator_checks_all_terminal_decisions() -> None:
     denied = Operation(
         op_id="denied",

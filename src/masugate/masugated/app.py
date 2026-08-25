@@ -17,7 +17,7 @@ import base64
 import binascii
 import json
 import re
-from collections.abc import AsyncIterator, Collection, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -705,6 +705,7 @@ def create_app(
     operator_principals: Collection[str] = (),
     broker: PendingEventBroker | None = None,
     lifespan_resource: Any | None = None,
+    lifespan_initializers: Sequence[Callable[[], Awaitable[None]]] = (),
     action_owners: Mapping[str, ActionOwnerBinding] | None = None,
     action_assertion_principals: Collection[str] = (),
     adapter_invocation_principals: Collection[str] = (),
@@ -726,9 +727,15 @@ def create_app(
     set.
     When ``lifespan_resource`` is supplied (the CLI passes its ledger), its
     ``open``/``close`` methods run once for the app process, preserving one pool.
+    ``lifespan_initializers`` run in order after that pool opens and before the
+    ASGI app serves traffic; provider schema setup therefore cannot race the
+    first governed request.
     """
 
     events = broker or PendingEventBroker()
+    initializers = tuple(lifespan_initializers)
+    if any(not callable(initializer) for initializer in initializers):
+        raise ValueError("lifespan initializers must be callable")
     tokens: dict[str, str] = {}
     for token, principal_id in token_principals.items():
         if (
@@ -781,11 +788,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if lifespan_resource is not None:
-            await lifespan_resource.open()
-        if artifact_store is not None:
-            await artifact_store.initialize()
         try:
+            if lifespan_resource is not None:
+                await lifespan_resource.open()
+            for initializer in initializers:
+                await initializer()
+            if artifact_store is not None:
+                await artifact_store.initialize()
             yield
         finally:
             if lifespan_resource is not None:

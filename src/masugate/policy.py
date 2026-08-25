@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import inspect
+import json
+from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime
 from time import perf_counter
 from typing import TypeGuard
 
 from masugate.certification import validate_certified_input_evidence
-from masugate.contracts import ContractRegistry, ResourceSession
+from masugate.contracts import ContractRegistry, ResourceSession, ViewResolution
 from masugate.errors import (
     CertificationError,
     ContractError,
@@ -30,6 +32,7 @@ from masugate.model import (
     CertificationPhase,
     DecisionEffect,
     Duration,
+    JsonValue,
     PolicyDecision,
     PolicyProvenance,
     Scalar,
@@ -38,6 +41,15 @@ from masugate.model import (
 )
 
 type ExpressionValue = Scalar | Duration
+
+
+def _unpack_view_resolution(
+    resolved: tuple[Scalar, int] | ViewResolution,
+) -> tuple[Scalar, int, Mapping[str, JsonValue]]:
+    if isinstance(resolved, ViewResolution):
+        return resolved.value, resolved.version, resolved.evidence
+    value, version = resolved
+    return value, version, {}
 
 
 def policy_version(policy: CompiledPolicy) -> str:
@@ -56,6 +68,36 @@ def policy_version(policy: CompiledPolicy) -> str:
 _EFFECT_RANK = {DecisionEffect.DENY: 0, DecisionEffect.ESCALATE: 1, DecisionEffect.ALLOW: 2}
 
 
+def _typed_expression_identity(value: ExpressionValue) -> tuple[type[object], object]:
+    """Keep JSON scalar type distinctions in policy-read identities."""
+
+    return type(value), value
+
+
+def _view_read_identity(read: ViewRead) -> tuple[object, ...]:
+    """Identify an exact replayable read while ignoring observation latency.
+
+    Temporal views can read one logical scope/version with different arguments,
+    anchors, or cutoffs.  Those are distinct decision inputs and must not be
+    collapsed merely because the function and retained state version match.
+    """
+
+    evidence = json.dumps(
+        dict(read.evidence),
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return (
+        read.function,
+        tuple(_typed_expression_identity(argument) for argument in read.arguments),
+        read.scope,
+        read.version,
+        _typed_expression_identity(read.value),
+        evidence,
+    )
+
+
 def _combine(decisions: list[PolicyDecision]) -> PolicyDecision:
     """Combine per-policy decisions **deny-overrides** (0.16).
 
@@ -63,8 +105,8 @@ def _combine(decisions: list[PolicyDecision]) -> PolicyDecision:
     with that effect the first in add-order wins (deterministic; explicit
     priority is a deferred extension — deny-overrides is order-independent on the
     *effect*, so ordering only names the winner). The combined decision carries
-    the winner's rule/reason, the UNION of every policy's reads (deduped by
-    function/scope/version — the full audit of what was read), and
+    the winner's rule/reason, the UNION of every policy's reads (deduped only
+    when the complete query/result/replay identity matches), and
     ``evaluated_policies`` = every (policy_id, version) that ran.
     """
     if not decisions:
@@ -84,10 +126,10 @@ def _combine(decisions: list[PolicyDecision]) -> PolicyDecision:
                 )
     winner = min(decisions, key=lambda d: _EFFECT_RANK[d.effect])
     merged_reads: list[ViewRead] = []
-    seen: set[tuple[str, str, int]] = set()
+    seen: set[tuple[object, ...]] = set()
     for d in decisions:
         for read in d.reads:
-            key = (read.function, read.scope, read.version)
+            key = _view_read_identity(read)
             if key not in seen:
                 seen.add(key)
                 merged_reads.append(read)
@@ -323,7 +365,7 @@ class PolicyRuntime:
                 raise PolicyEvaluationError(
                     f"{contract.name} resolver is async; use AsyncPolicyRuntime.aevaluate"
                 )
-            value, version = resolved
+            value, version, provider_evidence = _unpack_view_resolution(resolved)
             latency_ms = (perf_counter() - started) * 1000
             if self._enforce_view_latency and latency_ms > contract.max_latency_ms:
                 raise PolicyEvaluationError(
@@ -337,6 +379,7 @@ class PolicyRuntime:
                     scope=scope,
                     version=version,
                     latency_ms=latency_ms,
+                    evidence=provider_evidence,
                 )
             )
             return value
@@ -657,9 +700,9 @@ class AsyncPolicyRuntime(PolicyRuntime):
             started = perf_counter()
             resolved = contract.resolver(session, arguments, scope)
             if inspect.isawaitable(resolved):
-                value, version = await resolved
+                value, version, provider_evidence = _unpack_view_resolution(await resolved)
             else:
-                value, version = resolved
+                value, version, provider_evidence = _unpack_view_resolution(resolved)
             latency_ms = (perf_counter() - started) * 1000
             if self._enforce_view_latency and latency_ms > contract.max_latency_ms:
                 raise PolicyEvaluationError(
@@ -673,6 +716,7 @@ class AsyncPolicyRuntime(PolicyRuntime):
                     scope=scope,
                     version=version,
                     latency_ms=latency_ms,
+                    evidence=provider_evidence,
                 )
             )
             return value

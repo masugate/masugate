@@ -25,6 +25,7 @@ TransitionKind = Literal[
     "terminal-effect",
     "terminal-denial",
     "coordination-reservation",
+    "coordination-history-event",
     "terminal-settlement",
 ]
 
@@ -55,11 +56,12 @@ class Operation:
     policy metadata fields so a provider can bind this transition to its
     retained policy evaluation.
 
-    A reservation that can affect another operation's policy-visible state is
-    its own transition. Its later settlement is another transition with the
-    same ``causal_operation_id``. This makes a pending action visible to PSS;
-    provider or release-evidence verifiers enforce lifecycle pairing because
-    the generic checker only decides declared-state serializability.
+    A reservation or event-history append that can affect another operation's
+    policy-visible state is its own transition. Its later terminal decision or
+    settlement uses the same ``causal_operation_id``. This makes coordination
+    state visible to PSS; provider or release-evidence verifiers enforce
+    lifecycle pairing because the generic checker only decides declared-state
+    serializability.
     """
 
     op_id: str
