@@ -24,6 +24,10 @@ updates, visit the [MasuGate website](https://masugate.github.io/). Return to th
 
 ## Artifact reviewer path
 
+- [Review MasuGate](../REVIEWING.md) offers bounded 15-, 30-, and 60-minute
+  review paths and defines what counts as an independent reproduction.
+- [Independent reproductions](reproductions/README.md) records the status and
+  report template for the two requested clean, non-author runs.
 - [Artifact evaluation](artifact-evaluation.md) gives the review checklist.
 - [Release engineering](release-engineering.md) explains the release archive,
   clean-consumer, and container reproducibility controls.

@@ -1,0 +1,51 @@
+name: Project readiness task
+description: Track bounded maintainer, repository-administration, or external-validation work.
+title: "[Project]: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for work whose completion depends on a maintainer,
+        repository administrator, or independent reviewer. An unchecked task
+        is not complete, and this tracker does not extend a release claim.
+        Do not include credentials, private data, or sensitive reports.
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Required outcome
+      description: State the externally observable result and why it matters.
+    validations:
+      required: true
+  - type: dropdown
+    id: authority
+    attributes:
+      label: Required authority or dependency
+      options:
+        - Repository administrator
+        - Project maintainer
+        - Independent external reviewer
+        - Multiple roles
+    validations:
+      required: true
+  - type: input
+    id: owner
+    attributes:
+      label: Confirmed owner
+      description: Use a verified handle, or write "unassigned" when nobody has accepted ownership.
+      placeholder: "@handle or unassigned"
+    validations:
+      required: true
+  - type: textarea
+    id: completion_evidence
+    attributes:
+      label: Completion evidence
+      description: Identify the API field, immutable commit, public report, or other evidence that will prove completion.
+    validations:
+      required: true
+  - type: textarea
+    id: claim_impact
+    attributes:
+      label: Claim and release impact
+      description: State "none" or identify the exact claim, premise, exclusion, or release boundary affected.
+    validations:
+      required: true
