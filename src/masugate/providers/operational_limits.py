@@ -20,6 +20,7 @@ import json
 import re
 from collections.abc import Callable, Collection, Mapping
 from contextlib import AbstractAsyncContextManager
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast
@@ -347,6 +348,11 @@ def _decision_payload(decision: PolicyDecision) -> dict[str, JsonValue]:
         "reads": [
             {
                 "arguments": [_scalar_payload(argument) for argument in read.arguments],
+                **(
+                    {"evidence": deepcopy(dict(read.evidence))}
+                    if read.evidence
+                    else {}
+                ),
                 "function": read.function,
                 "latency_ms": read.latency_ms,
                 "scope": read.scope,
@@ -378,6 +384,7 @@ def _decision_from_payload(payload: Mapping[str, JsonValue]) -> PolicyDecision:
                     scope=cast(str, item["scope"]),
                     version=cast(int, item["version"]),
                     latency_ms=float(cast(float | int, item["latency_ms"])),
+                    evidence=cast(dict[str, JsonValue], item.get("evidence", {})),
                 )
             )
         provenance = tuple(

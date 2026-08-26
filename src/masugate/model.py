@@ -391,6 +391,16 @@ class ViewRead:
     scope: str
     version: int
     latency_ms: float
+    # Provider-owned replay material. The generic evaluator retains this
+    # mapping but does not interpret it; provider validators define its
+    # semantics. Empty preserves the legacy tuple-resolver representation.
+    evidence: Mapping[str, JsonValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        evidence = deepcopy(dict(self.evidence))
+        if any(type(name) is not str or not name for name in evidence):
+            raise ValueError("view-read evidence keys must be non-empty strings")
+        object.__setattr__(self, "evidence", MappingProxyType(evidence))
 
 
 @dataclass(frozen=True)

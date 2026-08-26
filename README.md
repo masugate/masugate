@@ -6,6 +6,7 @@ protected execution with an inspectable decision-and-effect record.
 
 **Explore:** [Visit the project website](https://masugate.github.io/) ·
 [Run in five minutes](#five-minute-local-demonstration) ·
+[Review MasuGate in 15, 30, or 60 minutes](REVIEWING.md) ·
 [Read the arXiv paper](https://arxiv.org/abs/2608.02764) ·
 [Trace the paper-to-code provenance](docs/paper-and-provenance.md) ·
 [Inspect the evidence](docs/claims-and-limitations.md#reading-evidence-responsibly) ·
@@ -62,6 +63,7 @@ policy state.
 | New to the project | [Concepts](docs/concepts.md) and [Architecture](docs/architecture.md) |
 | Assessing the research boundary | [Claims and limitations](docs/claims-and-limitations.md) |
 | Relating the implementation to the paper | [Paper and provenance](docs/paper-and-provenance.md) |
+| Offering a bounded review | [Review MasuGate](REVIEWING.md), then use the [issue tracker](https://github.com/masugate/masugate/issues) until the repository's Discussions surface is enabled |
 | Reviewing the artifact | [Artifact evaluation](docs/artifact-evaluation.md), [Release engineering](docs/release-engineering.md), [Reproduction](docs/reproduction.md), and [Expected results](docs/expected-results.md) |
 | Extending the implementation | [Code map](docs/code-map.md), [Governed action walkthrough](docs/governed-action-walkthrough.md), and [Extending MasuGate](docs/extending-masugate.md) |
 | Working at the wire boundary | [Protocol guide](docs/protocol.md) and the [normative protocol files](protocol/README.md) |

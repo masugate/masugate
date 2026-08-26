@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -28,9 +29,37 @@ class ResourceSession(Protocol):
     """Marker protocol for a resource-owned transaction/session."""
 
 
+@dataclass(frozen=True)
+class ViewResolution:
+    """A governance-view value plus optional provider replay evidence.
+
+    Existing providers may continue returning ``(value, version)`` tuples.
+    Evidence-bearing providers return this object so the runtime can retain
+    an authoritative observation anchor, snapshot cutoff, and query identity
+    without teaching the generic evaluator provider-specific semantics.
+    """
+
+    value: Scalar
+    version: int
+    evidence: Mapping[str, JsonValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if type(self.value) not in {bool, int, str}:
+            raise TypeError("view resolution value must be a supported scalar")
+        if type(self.version) is not int or self.version < 0:
+            raise ValueError("view resolution version must be a non-negative integer")
+        evidence = deepcopy(dict(self.evidence))
+        if any(type(name) is not str or not name for name in evidence):
+            raise ValueError("view resolution evidence keys must be non-empty strings")
+        object.__setattr__(self, "evidence", MappingProxyType(evidence))
+
+
+type ViewResolverResult = tuple[Scalar, int] | ViewResolution
+
+
 ViewResolver = Callable[
     [ResourceSession, tuple[Scalar | Duration, ...], str],
-    "tuple[Scalar, int] | Awaitable[tuple[Scalar, int]]",
+    "ViewResolverResult | Awaitable[ViewResolverResult]",
 ]
 ScopeResolver = Callable[[tuple[Scalar | Duration, ...]], str]
 EffectExecutor = Callable[
@@ -44,6 +73,7 @@ _CERTIFIED_INPUT_NAME = re.compile(
     r"^certified\.[A-Za-z_][A-Za-z0-9_]*$",
     re.ASCII,
 )
+_SEMANTIC_SHA256 = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 
 
 def _canonical_identity(value: object) -> bool:
@@ -245,6 +275,10 @@ class GovernanceViewContract:
     # escrow proof.
     reservation_literal_constraints: Mapping[int, Scalar | Duration] = field(default_factory=dict)
     provider_identity: ProviderIdentity | None = None
+    # Digest of the complete provider-owned view semantics. Providers with
+    # temporal behavior use this to bind a catalog declaration to one exact
+    # event predicate, window, cutoff, and replay contract.
+    semantic_digest: str | None = None
 
     def __post_init__(self) -> None:
         # Proof premises must not remain aliased to a caller-owned mutable map.
@@ -253,6 +287,14 @@ class GovernanceViewContract:
             "reservation_literal_constraints",
             MappingProxyType(dict(self.reservation_literal_constraints)),
         )
+        if self.semantic_digest is not None:
+            if (
+                type(self.semantic_digest) is not str
+                or _SEMANTIC_SHA256.fullmatch(self.semantic_digest) is None
+            ):
+                raise ValueError("view semantic_digest must be a lowercase SHA-256 digest")
+            if type(self.provider_identity) is not ProviderIdentity:
+                raise ValueError("a semantic view digest requires a provider identity")
 
 
 @dataclass(frozen=True)

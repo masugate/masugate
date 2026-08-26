@@ -379,6 +379,10 @@ test("getAudit returns a typed immutable governance receipt", async () => {
     );
     assert.equal(audit.terminal_serialization?.provider_atomic, true);
     assert.equal(audit.view_reads[0]?.scope, "team-budget:research");
+    assert.deepEqual(audit.view_reads[0]?.evidence, {
+      provider_id: "event-history",
+      event_cutoff: 42,
+    });
     assert.equal(
       audit.policy.evaluated_policy_provenance[0]?.bundle_id,
       "masugate.platform.safety",
@@ -1072,6 +1076,10 @@ function auditReceipt(idempotencyKey: string): JsonObject {
         scope: "team-budget:research",
         version: 3,
         latency_ms: 0.4,
+        evidence: {
+          provider_id: "event-history",
+          event_cutoff: 42,
+        },
       },
     ],
     authorization_evaluations: [

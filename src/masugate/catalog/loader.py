@@ -31,6 +31,7 @@ from masugate.contracts import (
     ContractRegistry,
     EffectContract,
     GovernanceViewContract,
+    ProviderIdentity,
     ReservationViewKind,
     ResourceSession,
 )
@@ -64,6 +65,7 @@ _ACTION = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$")
 _DOTTED = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_PROVIDER_IDENTITY = re.compile(r"^[!-~]{1,255}$", re.ASCII)
 _CAPABILITY = re.compile(r"^[a-z][a-z0-9-]{0,127}$", re.ASCII)
 _LAYER_RANK = {
     PolicyLayer.PLATFORM_SAFETY: 0,
@@ -175,6 +177,29 @@ def _resolution(value: object, context: str) -> RequirementResolution:
     return RequirementResolution(kind=kind, gap_id=gap_id, reason=reason)
 
 
+def _provider_identity(value: object, context: str) -> ProviderIdentity:
+    obj = _object(
+        value,
+        context,
+        required=frozenset({"provider_id", "implementation_version", "configuration_version"}),
+    )
+    return ProviderIdentity(
+        provider_id=_string(
+            obj["provider_id"], f"{context}.provider_id", pattern=_PROVIDER_IDENTITY
+        ),
+        implementation_version=_string(
+            obj["implementation_version"],
+            f"{context}.implementation_version",
+            pattern=_PROVIDER_IDENTITY,
+        ),
+        configuration_version=_string(
+            obj["configuration_version"],
+            f"{context}.configuration_version",
+            pattern=_PROVIDER_IDENTITY,
+        ),
+    )
+
+
 def _type(value: object, context: str) -> TypeName:
     return _enum(value, TypeName, context)
 
@@ -246,6 +271,7 @@ def _view(value: object, context: str) -> ViewRequirement:
                 "resolution",
             }
         ),
+        optional=frozenset({"provider_identity", "semantic_contract_sha256"}),
     )
     raw_latency = obj["max_latency_ms"]
     if type(raw_latency) is not int or raw_latency <= 0:
@@ -255,6 +281,27 @@ def _view(value: object, context: str) -> ViewRequirement:
     argument_types = tuple(
         _type(item, f"{context}.argument_types[{index}]")
         for index, item in enumerate(_list(obj["argument_types"], f"{context}.argument_types"))
+    )
+    has_identity = "provider_identity" in obj
+    has_semantic_pin = "semantic_contract_sha256" in obj
+    if has_identity != has_semantic_pin:
+        _error(
+            context,
+            "provider_identity and semantic_contract_sha256 must be declared together",
+        )
+    provider_identity = (
+        _provider_identity(obj["provider_identity"], f"{context}.provider_identity")
+        if has_identity
+        else None
+    )
+    semantic_contract_sha256 = (
+        _string(
+            obj["semantic_contract_sha256"],
+            f"{context}.semantic_contract_sha256",
+            pattern=_SHA256,
+        )
+        if has_semantic_pin
+        else None
     )
     return ViewRequirement(
         name=_string(obj["name"], f"{context}.name", pattern=_DOTTED),
@@ -268,6 +315,8 @@ def _view(value: object, context: str) -> ViewRequirement:
             obj["reservation_kind"], ReservationViewKind, f"{context}.reservation_kind"
         ),
         resolution=_resolution(obj["resolution"], f"{context}.resolution"),
+        provider_identity=provider_identity,
+        semantic_contract_sha256=semantic_contract_sha256,
     )
 
 

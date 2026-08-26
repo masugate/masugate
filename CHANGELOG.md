@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add an experimental, opt-in bounded event-history provider with three fixed
+  transfer-policy views, authenticated view evidence, lifecycle recording,
+  replay checks, and deterministic policy examples. This work remains outside
+  the `0.1.1` release claims and is not enabled by default.
+- Add bounded 15-, 30-, and 60-minute review paths, independent-reproduction
+  reporting, and explicit maintainer response ownership.
 - Reject duplicate retained baselines and conflicting typed values across
   repeated reads, and align the bounded exhaustive oracle with production
   malformed-history validation.

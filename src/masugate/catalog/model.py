@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from masugate.contracts import ReservationViewKind
+from masugate.contracts import ProviderIdentity, ReservationViewKind
 from masugate.language.ast import PolicyDefinition
 from masugate.model import ConsistencyGuarantee, PendingResolutionPlan, TypeName
+
+_SHA256 = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 
 
 class PolicyLayer(StrEnum):
@@ -72,6 +75,23 @@ class ViewRequirement:
     bounded: bool
     reservation_kind: ReservationViewKind
     resolution: RequirementResolution
+    provider_identity: ProviderIdentity | None = None
+    semantic_contract_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        has_identity = self.provider_identity is not None
+        has_semantic_pin = self.semantic_contract_sha256 is not None
+        if has_identity != has_semantic_pin:
+            raise ValueError(
+                "view provider_identity and semantic_contract_sha256 must be declared together"
+            )
+        if has_identity and type(self.provider_identity) is not ProviderIdentity:
+            raise TypeError("view provider_identity must be a ProviderIdentity")
+        if has_semantic_pin and (
+            type(self.semantic_contract_sha256) is not str
+            or _SHA256.fullmatch(self.semantic_contract_sha256) is None
+        ):
+            raise ValueError("view semantic_contract_sha256 must be a lowercase SHA-256 digest")
 
 
 @dataclass(frozen=True)

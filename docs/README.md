@@ -14,6 +14,8 @@ updates, visit the [MasuGate website](https://masugate.github.io/). Return to th
 - [Architecture](architecture.md) shows the component and trust boundaries.
 - [Governed action walkthrough](governed-action-walkthrough.md) traces one
   declared action through the implementation.
+- [Time-aware policies](time-aware-policies.md) follows one $50 vendor transfer
+  from business hours to rolling budgets, delayed review, and reservation.
 - [Claims and limitations](claims-and-limitations.md) states the ten recorded
   affirmative claims, their premises and required evidence, and the seven
   guarantees expressly excluded from the release boundary.
@@ -22,6 +24,10 @@ updates, visit the [MasuGate website](https://masugate.github.io/). Return to th
 
 ## Artifact reviewer path
 
+- [Review MasuGate](../REVIEWING.md) offers bounded 15-, 30-, and 60-minute
+  review paths and defines what counts as an independent reproduction.
+- [Independent reproductions](reproductions/README.md) records the status and
+  report template for the two requested clean, non-author runs.
 - [Artifact evaluation](artifact-evaluation.md) gives the review checklist.
 - [Release engineering](release-engineering.md) explains the release archive,
   clean-consumer, and container reproducibility controls.
@@ -39,6 +45,14 @@ updates, visit the [MasuGate website](https://masugate.github.io/). Return to th
 - [Code map](code-map.md) points to every included top-level component.
 - [Extending MasuGate](extending-masugate.md) describes the bounded extension
   surfaces.
+- [Bounded event history for policy](event-history-provider.md) documents the
+  experimental, opt-in PostgreSQL provider, its three fixed transfer views,
+  evidence model, activation warm-up, and current limits.
+- [Event-history provider implementation plan](event-history-provider-plan.md)
+  records implemented work, remaining delivery phases, and acceptance gates;
+  it is not a `0.1.1` release commitment.
+- [Event-history provider threat model](event-history-threat-model.md) records
+  the authority, consistency, retention, and abuse boundaries for that work.
 - [Testing](testing.md) describes the checks available in this candidate.
 - [Framework adapters](framework-adapters.md), the [CrewAI adapter profile](adapters/crewai.md),
   [Protocol](protocol.md), and [Connectors](connectors.md) describe their public contracts.

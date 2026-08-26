@@ -16,10 +16,10 @@ import pytest
 from masugate.contracts import ContractRegistry
 from masugate.coordinator import AsyncGovernedCoordinator
 from masugate.language import PolicyCompiler, parse_policy
-from masugate.model import ActionRequest, Principal, MasuGateMode, Scalar, TypeName
+from masugate.masugated import ActionOwnerBinding, create_app
+from masugate.model import ActionRequest, MasuGateMode, Principal, Scalar, TypeName
 from masugate.policy import AsyncPolicyRuntime, PolicySet
 from masugate.principals import PrincipalRegistry
-from masugate.masugated import ActionOwnerBinding, create_app
 from masugate.provider_assembly import EffectExecutionPosition
 from masugate.resources.postgres import AsyncPostgresLedger
 
@@ -714,6 +714,55 @@ async def test_transaction_pending_revalidates_to_stale_approval_deny(
         ).json()
         assert resolved["status"] == "denied"
         assert resolved["decision"]["rule_id"].endswith(".stale_approval")
+
+
+async def test_pending_approval_is_not_rebound_to_changed_principal_attributes(
+    pg_ledger: AsyncPostgresLedger,
+) -> None:
+    """A reviewer approves the retained request, not a silently rewritten subject."""
+
+    await _seed(pg_ledger, 0)
+    coordinator, app = _stack(
+        pg_ledger,
+        SCOPED_HOLD_POLICY,
+        MasuGateMode.TRANSACTION,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://masugated.test",
+    ) as client:
+        pending = (
+            await client.post(
+                "/v1/actions",
+                json=_action("principal-drift-approval", amount=5_000),
+                headers=_auth(),
+            )
+        ).json()
+        assert pending["status"] == "pending"
+
+        # PrincipalRegistry is normally deployment-owned and static. Mutating
+        # this test instance models a certified-registry refresh while review
+        # is outstanding.
+        coordinator._principals._principals["alice"] = {"team": "other"}
+
+        resolved = (
+            await client.post(
+                f"/v1/pending/{pending['pending_id']}/resolve",
+                json={"approved": True, "evidence": {"reviewer": "operator"}},
+                headers=_auth("operator-token"),
+            )
+        ).json()
+
+        assert resolved["status"] == "denied"
+        assert resolved["decision"]["rule_id"] == "principal_changed.stale_approval"
+        assert "attributes changed" in resolved["decision"]["reason"]
+
+        receipt = await client.get(resolved["audit_ref"], headers=_auth())
+        assert receipt.status_code == 200, receipt.text
+        assert receipt.json()["request"]["principal"] == {
+            "id": "alice",
+            "attributes": {"team": "research"},
+        }
 
 
 async def test_reservation_pending_holds_capacity_then_consumes_on_approval(

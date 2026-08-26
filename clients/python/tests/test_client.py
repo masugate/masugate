@@ -473,6 +473,7 @@ class FakeGovernanceResource:
                 "scope": read.scope,
                 "version": read.version,
                 "latency_ms": read.latency_ms,
+                **({"evidence": dict(read.evidence)} if read.evidence else {}),
             }
             for read in decision.reads
         ]
@@ -566,6 +567,7 @@ class FakeCoordinator:
                     scope="limit:default",
                     version=7,
                     latency_ms=0.25,
+                    evidence={"provider_id": "event-history", "event_cutoff": 42},
                 ),
             ),
             evaluated_policies=(("sdk-round-trip", "policy-v1"),),
@@ -733,6 +735,10 @@ async def test_execute_retry_is_one_effect_and_audit_round_trip() -> None:
         assert receipt.effect is not None
         assert receipt.effect.payload == {"effect_number": 1}
         assert receipt.view_reads[0].scope == "limit:default"
+        assert receipt.view_reads[0].evidence == {
+            "provider_id": "event-history",
+            "event_cutoff": 42,
+        }
 
 
 async def test_escalate_list_stream_resolve_and_terminal_audit() -> None:

@@ -10,8 +10,10 @@ therefore, the same resource-owned ``ResourceSession`` factory.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -37,7 +39,15 @@ from masugate.contracts import (
     ResourceSession,
 )
 from masugate.errors import ContractError
-from masugate.model import ActionRequest, JsonValue, PendingResolutionPlan
+from masugate.model import (
+    ActionRequest,
+    AuthorizationEvaluation,
+    CertificationPhase,
+    JsonValue,
+    OperationResult,
+    PendingResolutionPlan,
+    PolicyDecision,
+)
 
 _IDENTITY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,254}$", re.ASCII)
 
@@ -53,6 +63,29 @@ class EffectExecutionPosition(StrEnum):
 
     TRANSACTIONAL = "transactional"
     PROTECTED_EXTERNAL = "protected-external"
+
+
+class LifecycleSlot(StrEnum):
+    """Provider-owned lifecycle positions that may produce history events.
+
+    The slots name where an observation is made, not an event schema. Concrete
+    providers remain responsible for declaring the event kind, authoritative
+    timestamp meaning, typed facts, and replay identity associated with each
+    supported slot.
+    """
+
+    FRONT_DOOR = "front-door"
+    PROTECTED_ADMISSION = "protected-admission"
+    AUTHORIZATION_DECISION = "authorization-decision"
+    RESERVATION_CREATED = "reservation-created"
+    PENDING_CREATED = "pending-created"
+    TRANSACTIONAL_EFFECT = "transactional-effect"
+    REVIEW_RESOLUTION = "review-resolution"
+    TERMINAL_DECISION = "terminal-decision"
+    CONNECTOR_HANDOFF = "connector-handoff"
+    CONNECTOR_OBSERVATION = "connector-observation"
+    CONNECTOR_RECONCILIATION = "connector-reconciliation"
+    CONNECTOR_SETTLEMENT = "connector-settlement"
 
 
 @dataclass(frozen=True)
@@ -104,6 +137,119 @@ class CoordinationDomain:
             raise ContractError(
                 "provider assembly coordination-domain resource must own ResourceSession creation"
             )
+
+
+@dataclass(frozen=True)
+class LifecycleRecord:
+    """One immutable input delivered at a protected lifecycle boundary.
+
+    ``transition_id`` is stable across transaction retries. It distinguishes
+    admission and resolution transitions for the same operation and gives a
+    concrete recorder enough information to derive its idempotent event key.
+    ``write_scopes`` is the recorder-specific scope set resolved before the
+    transaction began and already included in the coordinator's lock set.
+    """
+
+    transition_id: str
+    slot: LifecycleSlot
+    request: ActionRequest
+    occurred_at: datetime
+    write_scopes: frozenset[str]
+    phase: CertificationPhase | None = None
+    decision: PolicyDecision | None = None
+    result: OperationResult | None = None
+    evaluation: AuthorizationEvaluation | None = None
+    payload: Mapping[str, JsonValue] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _identity(self.transition_id, "lifecycle transition id")
+        if type(self.slot) is not LifecycleSlot:
+            raise ContractError("lifecycle record has an invalid slot")
+        if type(self.request) is not ActionRequest:
+            raise ContractError("lifecycle record has a malformed request")
+        if (
+            type(self.occurred_at) is not datetime
+            or self.occurred_at.tzinfo is None
+            or self.occurred_at.utcoffset() is None
+        ):
+            raise ContractError("lifecycle record occurred_at must be timezone-aware")
+        if type(self.write_scopes) is not frozenset or any(
+            type(scope) is not str or not scope for scope in self.write_scopes
+        ):
+            raise ContractError("lifecycle record write scopes must be canonical strings")
+        if self.phase is not None and type(self.phase) is not CertificationPhase:
+            raise ContractError("lifecycle record has an invalid certification phase")
+        if self.decision is not None and type(self.decision) is not PolicyDecision:
+            raise ContractError("lifecycle record has a malformed decision")
+        if self.result is not None and type(self.result) is not OperationResult:
+            raise ContractError("lifecycle record has a malformed result")
+        if self.evaluation is not None and type(self.evaluation) is not AuthorizationEvaluation:
+            raise ContractError("lifecycle record has a malformed authorization evaluation")
+        object.__setattr__(self, "payload", MappingProxyType(deepcopy(dict(self.payload))))
+
+
+LifecycleScopeResolver = Callable[[ActionRequest], frozenset[str]]
+LifecycleRecordWriter = Callable[
+    [ResourceSession, LifecycleRecord],
+    "None | Awaitable[None]",
+]
+
+
+@dataclass(frozen=True)
+class GovernanceLifecycleRecorder:
+    """A lifecycle writer bound to one exact atomic coordination resource.
+
+    ``scope_resolver`` must be pure and return the complete union of scopes any
+    supported lifecycle slot can write for the request. The coordinator calls
+    it before opening a transaction and never permits a hook to add a late
+    scope. ``writer`` receives the exact ``ResourceSession`` used for policy
+    reads, durable results, pending state, and transactional effects.
+    """
+
+    recorder_id: str
+    owner: str
+    provider_identity: ProviderIdentity
+    coordination_domain: CoordinationDomain
+    scope_derivation_id: str
+    resource: object
+    actions: frozenset[str]
+    scope_resolver: LifecycleScopeResolver
+    writer: LifecycleRecordWriter
+
+    def __post_init__(self) -> None:
+        _identity(self.recorder_id, "lifecycle recorder id")
+        _identity(self.owner, "lifecycle recorder owner")
+        if type(self.provider_identity) is not ProviderIdentity:
+            raise ContractError("lifecycle recorder has a malformed provider identity")
+        if type(self.coordination_domain) is not CoordinationDomain:
+            raise ContractError("lifecycle recorder has a malformed coordination domain")
+        _identity(self.scope_derivation_id, "lifecycle recorder scope-derivation id")
+        if self.resource is not self.coordination_domain.resource:
+            raise ContractError(
+                "lifecycle recorder must use its coordination domain's exact resource"
+            )
+        if type(self.actions) is not frozenset or not self.actions:
+            raise ContractError("lifecycle recorder must declare at least one action")
+        for action in self.actions:
+            _identity(action, "lifecycle recorder action")
+        if not callable(self.scope_resolver):
+            raise ContractError("lifecycle recorder scope resolver must be callable")
+        if not callable(self.writer):
+            raise ContractError("lifecycle recorder writer must be callable")
+
+    def write_scopes(self, request: ActionRequest) -> frozenset[str]:
+        """Resolve and validate the recorder's predeclared write scopes."""
+
+        if request.action not in self.actions:
+            return frozenset()
+        scopes = self.scope_resolver(request)
+        if type(scopes) is not frozenset or any(
+            type(scope) is not str or not scope for scope in scopes
+        ):
+            raise ContractError(
+                f"lifecycle recorder {self.recorder_id!r} returned malformed write scopes"
+            )
+        return scopes
 
 
 @dataclass(frozen=True)
@@ -182,6 +328,7 @@ class ProviderModule:
     effects: tuple[EffectBinding, ...] = ()
     certified_inputs: tuple[CertifiedInputContract, ...] = ()
     protected_executions: tuple[ProtectedExecutionRegistration, ...] = ()
+    lifecycle_recorders: tuple[GovernanceLifecycleRecorder, ...] = ()
 
     def __post_init__(self) -> None:
         _identity(self.module_id, "module id")
@@ -222,6 +369,42 @@ class ProviderModule:
                 raise ContractError(
                     f"certified input {certified_contract.name!r} does not bind the module "
                     "provider identity"
+                )
+        seen_recorders: set[str] = set()
+        for recorder in self.lifecycle_recorders:
+            if type(recorder) is not GovernanceLifecycleRecorder:
+                raise ContractError(
+                    f"provider module {self.module_id!r} has a malformed lifecycle recorder"
+                )
+            if recorder.recorder_id in seen_recorders:
+                raise ContractError(
+                    f"provider module {self.module_id!r} registers duplicate lifecycle "
+                    f"recorder {recorder.recorder_id!r}"
+                )
+            seen_recorders.add(recorder.recorder_id)
+            if recorder.owner != self.module_id:
+                raise ContractError(
+                    f"lifecycle recorder {recorder.recorder_id!r} has owner "
+                    f"{recorder.owner!r}, expected module {self.module_id!r}"
+                )
+            if recorder.provider_identity != self.identity:
+                raise ContractError(
+                    f"lifecycle recorder {recorder.recorder_id!r} does not bind the module "
+                    "provider identity"
+                )
+            if recorder.coordination_domain is not self.domain:
+                raise ContractError(
+                    f"lifecycle recorder {recorder.recorder_id!r} does not bind the module's "
+                    "exact coordination domain"
+                )
+            if recorder.resource is not self.domain.resource:
+                raise ContractError(
+                    f"lifecycle recorder {recorder.recorder_id!r} does not use the module's "
+                    "exact coordination resource"
+                )
+            if recorder.scope_derivation_id != scope_derivation_id:
+                raise ContractError(
+                    f"lifecycle recorder {recorder.recorder_id!r} has mismatched scope derivation"
                 )
         effects_by_action = {binding.contract.action: binding for binding in self.effects}
         seen_registrations: set[str] = set()
@@ -271,6 +454,7 @@ class ActionAssembly:
     position: EffectExecutionPosition
     connector_id: str | None
     pending_plan: PendingResolutionPlan | None
+    lifecycle_recorder_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -330,6 +514,22 @@ class ProviderAssembly:
                     return registration.runner
         raise ContractError(f"action {action!r} has no registered protected execution runner")
 
+    def lifecycle_recorders_for(self, action: str) -> tuple[GovernanceLifecycleRecorder, ...]:
+        """Return lifecycle recorders admitted for one assembled action."""
+
+        assembled = self.action(action)
+        by_id = {
+            recorder.recorder_id: recorder
+            for module in self.modules
+            for recorder in module.lifecycle_recorders
+        }
+        try:
+            return tuple(by_id[recorder_id] for recorder_id in assembled.lifecycle_recorder_ids)
+        except KeyError as exc:  # pragma: no cover - construction validates this mapping
+            raise ContractError(
+                f"action {action!r} references an unavailable lifecycle recorder"
+            ) from exc
+
 
 def _unique_requirements[T](
     values: Sequence[T],
@@ -346,6 +546,16 @@ def _unique_requirements[T](
 
 
 def _view_matches(requirement: ViewRequirement, contract: GovernanceViewContract) -> bool:
+    if contract.semantic_digest is None:
+        semantic_contract_matches = (
+            requirement.semantic_contract_sha256 is None and requirement.provider_identity is None
+        )
+    else:
+        semantic_contract_matches = (
+            requirement.semantic_contract_sha256 == contract.semantic_digest
+            and contract.provider_identity is not None
+            and requirement.provider_identity == contract.provider_identity
+        )
     return (
         requirement.name == contract.name
         and requirement.argument_types == contract.argument_types
@@ -355,6 +565,7 @@ def _view_matches(requirement: ViewRequirement, contract: GovernanceViewContract
         and requirement.max_latency_ms == contract.max_latency_ms
         and requirement.bounded is contract.bounded
         and requirement.reservation_kind is contract.reservation_kind
+        and semantic_contract_matches
     )
 
 
@@ -406,6 +617,7 @@ def assemble_provider_domain(
     runtime_views: dict[str, tuple[ProviderModule, GovernanceViewContract]] = {}
     runtime_effects: dict[str, tuple[ProviderModule, EffectBinding]] = {}
     runtime_certified: dict[str, tuple[ProviderModule, CertifiedInputContract]] = {}
+    runtime_recorders: dict[str, tuple[ProviderModule, GovernanceLifecycleRecorder]] = {}
     registry = ContractRegistry()
     for module in ordered:
         for runtime_view in module.views:
@@ -426,6 +638,10 @@ def assemble_provider_domain(
                 )
             runtime_certified[runtime_input.name] = (module, runtime_input)
             registry.register_certified_input(runtime_input)
+        for recorder in module.lifecycle_recorders:
+            if recorder.recorder_id in runtime_recorders:
+                raise ContractError(f"duplicate lifecycle recorder id {recorder.recorder_id!r}")
+            runtime_recorders[recorder.recorder_id] = (module, recorder)
 
     effects = _unique_requirements(
         tuple(requirement for bundle in catalog.bundles for requirement in bundle.effects),
@@ -482,6 +698,19 @@ def assemble_provider_domain(
             raise ContractError(
                 f"runtime certified input {input_name!r} conflicts with its catalog declaration"
             )
+    unknown_recorder_actions = sorted(
+        {
+            action
+            for _, recorder in runtime_recorders.values()
+            for action in recorder.actions
+            if action not in effects
+        }
+    )
+    if unknown_recorder_actions:
+        raise ContractError(
+            "lifecycle recorders name actions outside the assembled catalog: "
+            f"{unknown_recorder_actions}"
+        )
 
     action_assemblies: dict[str, ActionAssembly] = {}
     policies_by_action: dict[str, list[LoadedPolicy]] = {}
@@ -498,6 +727,17 @@ def assemble_provider_domain(
             None,
         )
         action_modules = {effect_module.module_id}
+        action_recorders = tuple(
+            sorted(
+                (
+                    recorder
+                    for _, recorder in runtime_recorders.values()
+                    if effect_action in recorder.actions
+                ),
+                key=lambda recorder: recorder.recorder_id,
+            )
+        )
+        action_modules.update(recorder.owner for recorder in action_recorders)
         for policy in policies_by_action.get(effect_action, []):
             for view_name in policy.required_views:
                 action_modules.add(runtime_views[view_name][0].module_id)
@@ -520,6 +760,7 @@ def assemble_provider_domain(
                 position=binding.position,
                 protected_runner_registered=protected_registration is not None,
             ),
+            lifecycle_recorder_ids=tuple(recorder.recorder_id for recorder in action_recorders),
         )
 
     return ProviderAssembly(
@@ -598,6 +839,9 @@ __all__ = [
     "CoordinationDomain",
     "EffectBinding",
     "EffectExecutionPosition",
+    "GovernanceLifecycleRecorder",
+    "LifecycleRecord",
+    "LifecycleSlot",
     "ProtectedExecutionRegistration",
     "ProtectedExternalExecutor",
     "ProviderAssembly",

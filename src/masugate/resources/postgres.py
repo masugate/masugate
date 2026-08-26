@@ -11,6 +11,7 @@ import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -42,6 +43,7 @@ from masugate.model import (
     DecisionEffect,
     Duration,
     JsonValue,
+    MasuGateMode,
     OperationMetrics,
     OperationResult,
     OperationStatus,
@@ -51,7 +53,6 @@ from masugate.model import (
     PolicyProvenance,
     Principal,
     ProtectedArtifactMetadata,
-    MasuGateMode,
     ResourceFootprint,
     Scalar,
     TypeName,
@@ -193,13 +194,17 @@ class PostgresSession:
     ``certified_now`` is the server-certified admission timestamp (0.12): set
     once by :meth:`AsyncPostgresLedger.certify_admission` after scope locks are
     acquired, then used as the single time anchor for every window/expiry
-    comparison and effect timestamp in this operation. ``None`` (data-plane use
+    comparison and effect timestamp in this operation. ``certified_evaluation_now``
+    retains only the most recent fresh provider-clock observation made for a
+    protected authorization/lifecycle boundary; unlike the admission anchor it
+    may advance within the transaction. ``None`` (data-plane use
     without a coordinator) makes time-anchored queries fall back to the DB's
     ``now()`` — still server-side; the client clock never anchors anything.
     """
 
     connection: AsyncConnection[dict[str, Any]]
     certified_now: datetime | None = None
+    certified_evaluation_now: datetime | None = None
     cached_idempotency_identity: tuple[str, str] | None = None
     cached_record: dict[str, JsonValue] | None = None
     cached_result_is_pending: bool = False
@@ -309,17 +314,42 @@ def _decode_metrics(record: dict[str, JsonValue]) -> OperationMetrics:
 
 
 def _encode_read(read: ViewRead) -> dict[str, JsonValue]:
-    return {
+    # Legacy PostgreSQL audit rows flattened Duration arguments to integer
+    # seconds. Keep that encoding for evidence-free reads so retained fixture
+    # digests remain stable, but evidence-bearing reads need the exact argument
+    # type for provider semantic replay (``10m`` is not the Int ``600``).
+    arguments: list[JsonValue] = [
+        (
+            {"duration_seconds": argument.seconds}
+            if read.evidence and type(argument) is Duration
+            else argument.seconds
+            if type(argument) is Duration
+            else cast(JsonValue, argument)
+        )
+        for argument in read.arguments
+    ]
+    payload: dict[str, JsonValue] = {
         "function": read.function,
-        "arguments": [
-            argument.seconds if isinstance(argument, Duration) else argument
-            for argument in read.arguments
-        ],
+        "arguments": arguments,
         "value": read.value,
         "scope": read.scope,
         "version": read.version,
         "latency_ms": read.latency_ms,
     }
+    if read.evidence:
+        payload["evidence"] = deepcopy(dict(read.evidence))
+    return payload
+
+
+def _decode_read_argument(value: JsonValue) -> Scalar | Duration:
+    if isinstance(value, dict) and set(value) == {"duration_seconds"}:
+        seconds = value["duration_seconds"]
+        if type(seconds) is not int:
+            raise ResourceError("durable view-read Duration argument is malformed")
+        return Duration(seconds)
+    if type(value) in {bool, int, str}:
+        return cast(Scalar, value)
+    raise ResourceError("durable view-read argument is malformed")
 
 
 def _encode_decision(decision: PolicyDecision) -> dict[str, JsonValue]:
@@ -358,11 +388,15 @@ def _decode_decision(record: dict[str, JsonValue]) -> PolicyDecision:
         reads.append(
             ViewRead(
                 function=cast(str, read["function"]),
-                arguments=tuple(cast(list[Scalar], read["arguments"])),
+                arguments=tuple(
+                    _decode_read_argument(argument)
+                    for argument in cast(list[JsonValue], read["arguments"])
+                ),
                 value=cast(Scalar, read["value"]),
                 scope=cast(str, read["scope"]),
                 version=cast(int, read["version"]),
                 latency_ms=float(cast(float | int, read["latency_ms"])),
+                evidence=cast(dict[str, JsonValue], read.get("evidence", {})),
             )
         )
     evaluated_raw = cast(list[JsonValue], record.get("evaluated_policies", []))
@@ -1350,6 +1384,7 @@ class AsyncPostgresLedger:
         if row is None:  # pragma: no cover - lock_barrier always yields one row
             raise ResourceError("failed to acquire and certify admission")
         pg.certified_now = cast(datetime, row["certified"])
+        pg.certified_evaluation_now = None
         pg.cached_idempotency_identity = identity
         pg.cached_record = None
         pg.cached_result_is_pending = False
@@ -1391,6 +1426,7 @@ class AsyncPostgresLedger:
             raise ResourceError("failed to read certified admission time")
         certified = cast(datetime, row["certified"])
         pg.certified_now = certified
+        pg.certified_evaluation_now = None
         return certified
 
     async def certify_authorization_evaluation(
@@ -1409,7 +1445,9 @@ class AsyncPostgresLedger:
         row = await (await pg.execute("SELECT clock_timestamp() AS evaluated_at")).fetchone()
         if row is None:  # pragma: no cover - SELECT of a literal always returns
             raise ResourceError("failed to read authorization evaluation time")
-        return cast(datetime, row["evaluated_at"])
+        evaluated_at = cast(datetime, row["evaluated_at"])
+        pg.certified_evaluation_now = evaluated_at
+        return evaluated_at
 
     # -- views (merged value + version) ------------------------------------ #
 

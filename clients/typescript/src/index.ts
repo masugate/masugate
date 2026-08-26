@@ -193,6 +193,7 @@ export interface ViewRead {
   scope: string;
   version: number;
   latency_ms: number;
+  evidence?: JsonObject;
 }
 
 export interface AppliedEffect<Payload extends JsonObject = JsonObject> {
@@ -1860,7 +1861,7 @@ function parseViewReads(value: unknown): ViewRead[] {
     const read = contractObject(
       item,
       itemContext,
-      ["function", "arguments", "value", "scope", "version", "latency_ms"],
+      ["function", "arguments", "value", "scope", "version", "latency_ms", "evidence"],
       ["function", "arguments", "value", "scope", "version", "latency_ms"],
     );
     if (!Array.isArray(read["arguments"])) {
@@ -1883,6 +1884,9 @@ function parseViewReads(value: unknown): ViewRead[] {
       scope: requireString(read, "scope", itemContext, true),
       version,
       latency_ms: latency,
+      ...(hasOwn(read, "evidence")
+        ? { evidence: parseJsonObject(read["evidence"], `${itemContext}.evidence`) }
+        : {}),
     };
   });
 }

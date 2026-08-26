@@ -32,6 +32,7 @@ from masugate.catalog import (
 from masugate.contracts import ContractRegistry
 from masugate.coordinator import AsyncGovernedCoordinator
 from masugate.language import PolicyCompiler, parse_policy
+from masugate.masugated.app import ActionOwnerBinding, create_app
 from masugate.model import MasuGateMode, Scalar, TypeName
 from masugate.operations import (
     DEFAULT_OPERATION_PACK_CANONICAL_BYTES,
@@ -46,8 +47,11 @@ from masugate.operations import (
 )
 from masugate.policy import AsyncPolicyRuntime, PolicySet
 from masugate.principals import PrincipalRegistry
-from masugate.masugated.app import ActionOwnerBinding, create_app
 from masugate.provider_assembly import ProviderAssembly, assemble_provider_domain
+from masugate.providers.event_history.provider import (
+    EventHistoryProvider,
+    EventHistoryProviderConfig,
+)
 from masugate.resources.postgres import AsyncPostgresLedger
 
 _BOOLEAN_SECURITY_ATTRIBUTES = frozenset(
@@ -207,6 +211,7 @@ def build_app(
     token_principals: Mapping[str, str],
     mode: MasuGateMode = MasuGateMode.TRANSACTION,
     action_modes: Mapping[str, MasuGateMode] | None = None,
+    event_history_config: EventHistoryProviderConfig | None = None,
 ) -> FastAPI:
     """Build a low-level embedding/test stack from raw policy text.
 
@@ -223,8 +228,17 @@ def build_app(
         set(certified_principals),
     )
     ledger = AsyncPostgresLedger(dsn)
+    ledger_module = ledger.provider_module()
+    event_history = (
+        EventHistoryProvider(ledger_module.domain, config=event_history_config)
+        if event_history_config is not None
+        else None
+    )
     registry = ContractRegistry()
     ledger.install_contracts(registry)
+    if event_history is not None:
+        for view in event_history.views:
+            registry.register_view(view)
     compiler = PolicyCompiler(registry, _principal_types(certified_principals))
     policies = PolicySet()
     for source in policy_sources:
@@ -237,6 +251,9 @@ def build_app(
         PrincipalRegistry(certified_principals),
         mode=mode,
         action_modes=action_modes,
+        lifecycle_recorders=(
+            (event_history.lifecycle_recorder,) if event_history is not None else ()
+        ),
     )
     return create_app(
         coordinator,
@@ -248,6 +265,9 @@ def build_app(
             if attributes.get("masugate_operator") is True
         },
         lifespan_resource=ledger,
+        lifespan_initializers=(
+            (event_history.initialize_resource,) if event_history is not None else ()
+        ),
     )
 
 
@@ -264,6 +284,7 @@ def build_trusted_app(
     compiled_operation_routes: CompiledOperationRoutes | None = None,
     connector_registry: ConnectorRegistry | None = None,
     artifact_store: SqliteArtifactStore | None = None,
+    event_history_config: EventHistoryProviderConfig | None = None,
 ) -> FastAPI:
     """Build the production stack through the non-waivable catalog boundary."""
 
@@ -280,9 +301,19 @@ def build_trusted_app(
         disabled_bundle_ids=disabled_owner_bundle_ids,
     )
     ledger = AsyncPostgresLedger(dsn)
+    ledger_module = ledger.provider_module()
+    event_history = (
+        EventHistoryProvider(ledger_module.domain, config=event_history_config)
+        if event_history_config is not None
+        else None
+    )
     assembly = assemble_provider_domain(
         trusted.catalog,
-        (ledger.provider_module(),),
+        (
+            (ledger_module, event_history.provider_module())
+            if event_history is not None
+            else (ledger_module,)
+        ),
     )
     if (compiled_operation_routes is None) is not (connector_registry is None):
         raise ValueError(
@@ -307,6 +338,9 @@ def build_trusted_app(
         PrincipalRegistry(certified_principals),
         mode=mode,
         action_modes=action_modes,
+        lifecycle_recorders=(
+            assembly.lifecycle_recorders_for("transfer") if event_history is not None else ()
+        ),
     )
     return create_app(
         coordinator,
@@ -318,6 +352,9 @@ def build_trusted_app(
             if attributes.get("masugate_operator") is True
         },
         lifespan_resource=ledger,
+        lifespan_initializers=(
+            (event_history.initialize_resource,) if event_history is not None else ()
+        ),
         action_owners=_action_owner_bindings(assembly),
         # The established header-only setting retains its public adapter integration
         # semantics. A separately certified adapter setting opts into the
@@ -376,6 +413,14 @@ def _parser() -> argparse.ArgumentParser:
         "--artifact-store",
         help="Worker-owned SQLite path for bounded connector ecosystem staged payloads",
     )
+    parser.add_argument(
+        "--event-history",
+        action="store_true",
+        help=(
+            "Enable the bounded PostgreSQL event-history provider; the trusted catalog "
+            "must declare its three fixed views; scoped-hold actions are not supported"
+        ),
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     return parser
@@ -433,6 +478,7 @@ def main() -> None:
         compiled_operation_routes=compiled_operation_routes,
         connector_registry=connector_registry,
         artifact_store=artifact_store,
+        event_history_config=(EventHistoryProviderConfig() if args.event_history else None),
     )
     uvicorn.run(app, host=cast(str, args.host), port=cast(int, args.port))
 

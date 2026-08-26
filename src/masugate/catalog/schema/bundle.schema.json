@@ -20,6 +20,26 @@
       "type": "string",
       "pattern": "^(?!.*[\\r\\n])[A-Za-z][A-Za-z0-9_.-]{0,127}$"
     },
+    "canonical_identity": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^[\\u0021-\\u007e]+$"
+    },
+    "provider_identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "provider_id",
+        "implementation_version",
+        "configuration_version"
+      ],
+      "properties": {
+        "provider_id": {"$ref": "#/$defs/canonical_identity"},
+        "implementation_version": {"$ref": "#/$defs/canonical_identity"},
+        "configuration_version": {"$ref": "#/$defs/canonical_identity"}
+      }
+    },
     "cname": {
       "type": "string",
       "pattern": "^(?!.*[\\r\\n])[A-Za-z_][A-Za-z0-9_]*$"
@@ -173,8 +193,23 @@
             "available-capacity"
           ]
         },
+        "provider_identity": {"$ref": "#/$defs/provider_identity"},
+        "semantic_contract_sha256": {
+          "type": "string",
+          "pattern": "^(?!.*[\\r\\n])[0-9a-f]{64}$"
+        },
         "resolution": {"$ref": "#/$defs/resolution"}
-      }
+      },
+      "allOf": [
+        {
+          "if": {"required": ["provider_identity"]},
+          "then": {"required": ["semantic_contract_sha256"]}
+        },
+        {
+          "if": {"required": ["semantic_contract_sha256"]},
+          "then": {"required": ["provider_identity"]}
+        }
+      ]
     },
     "certified_input": {
       "type": "object",

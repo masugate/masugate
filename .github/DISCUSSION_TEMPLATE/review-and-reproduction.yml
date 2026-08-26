@@ -1,0 +1,111 @@
+title: "[Review] "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reviewing MasuGate. Choose a bounded path from
+        [Review MasuGate](https://github.com/masugate/masugate/blob/main/REVIEWING.md)
+        and do not include credentials, private data, generated archives, or
+        sensitive logs. Security and conduct reports belong at
+        masugate.governance@gmail.com.
+
+        The primary response owner is @PicksPeng and the backup is
+        @xiaodiwu-umd. In-scope reports receive an initial acknowledgement
+        within two business days as defined in
+        [SUPPORT.md](https://github.com/masugate/masugate/blob/main/SUPPORT.md);
+        this is not a resolution or merge deadline.
+  - type: dropdown
+    id: review_path
+    attributes:
+      label: Review path
+      description: Which bounded path did you follow?
+      options:
+        - 15-minute boundary review
+        - 30-minute common-fixture reproduction
+        - 60-minute evidence-path review
+        - Experimental event-history policy examples
+    validations:
+      required: true
+  - type: dropdown
+    id: relationship
+    attributes:
+      label: Relationship to MasuGate
+      description: This determines whether a clean run can count as independent reproduction.
+      options:
+        - Independent reviewer; not a paper author or repository maintainer
+        - Contributor; not a paper author or repository maintainer
+        - Paper author or repository maintainer
+        - Prefer to describe in the report
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Reviewed commit
+      description: Provide the full Git commit SHA, not only a branch name.
+      placeholder: 40-character commit SHA
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: For an execution path, include OS/architecture, tool versions, environment origin, and clean-state details. For the 15-minute path, write “not run.”
+      placeholder: |
+        OS and architecture:
+        Python / Git / Node / npm / uv / Docker / Compose:
+        Local, institutional, or cloud environment:
+        Fresh machine or VM and fresh clone:
+        Existing shared image caches, if any:
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Result
+      options:
+        - CLEAR
+        - QUESTION
+        - DEFECT
+        - PASS
+        - FAIL
+        - SKIPPED
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands and deviations
+      description: State that the documented commands were followed verbatim, or provide exact nonsecret deviations. A 15-minute review may write “not run.”
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: Observations and evidence boundary
+      description: Include setup, demo, verifier, cleanup, source/candidate clean-tree status, and SHA-256 or MISSING status for all three named evidence files when applicable. Say what the result does and does not establish.
+      placeholder: |
+        Source checkout status before setup:
+        Retained candidate status after demonstration and verifier, before setup cleanup:
+        setup-manifest.json SHA-256 or MISSING:
+        procurement.json SHA-256 or MISSING:
+        run-metadata.json SHA-256 or MISSING:
+        Setup result and elapsed time:
+        Demonstration result and elapsed time:
+        Verifier result:
+        Cleanup result:
+        Source checkout status after all cleanup:
+        What this establishes:
+        What this does not establish:
+    validations:
+      required: true
+  - type: checkboxes
+    id: safe_report
+    attributes:
+      label: Safe public report
+      options:
+        - label: I did not include credentials, private data, customer identifiers, generated archives, private paths, or sensitive logs.
+          required: true
+        - label: I recorded failures, skips, and command deviations without relabeling them as passes.
+          required: true

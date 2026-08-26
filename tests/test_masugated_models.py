@@ -11,9 +11,20 @@ from masugate_client import canonical_adapter_envelope, create_adapter_invocatio
 from pydantic import ValidationError
 
 from masugate.coordinator import AsyncGovernedCoordinator
-from masugate.model import DecisionEffect, OperationResult, PolicyDecision
 from masugate.masugated.app import ActionBody, ActionOwnerBinding, ResolveBody, create_app
+from masugate.model import DecisionEffect, OperationResult, PolicyDecision
 from masugate.provider_assembly import EffectExecutionPosition
+
+
+class _LifespanResource:
+    def __init__(self, trace: list[str]) -> None:
+        self.trace = trace
+
+    async def open(self) -> None:
+        self.trace.append("open")
+
+    async def close(self) -> None:
+        self.trace.append("close")
 
 
 @pytest.mark.parametrize("approved", ["yes", "false", "no", 1, 0, 1.0])
@@ -31,6 +42,53 @@ def test_action_scalars_reject_float_to_bool_or_int_coercion() -> None:
                 "idempotency_key": "logical-call-1",
             }
         )
+
+
+async def test_provider_lifespan_initializers_run_after_open_and_before_serving() -> None:
+    trace: list[str] = []
+    resource = _LifespanResource(trace)
+
+    async def first() -> None:
+        trace.append("first")
+
+    async def second() -> None:
+        trace.append("second")
+
+    app = create_app(
+        cast(Any, object()),
+        cast(Any, object()),
+        {},
+        lifespan_resource=resource,
+        lifespan_initializers=(first, second),
+    )
+
+    async with app.router.lifespan_context(app):
+        trace.append("serving")
+
+    assert trace == ["open", "first", "second", "serving", "close"]
+
+
+async def test_failed_provider_lifespan_initializer_closes_open_resource() -> None:
+    trace: list[str] = []
+    resource = _LifespanResource(trace)
+
+    async def fail() -> None:
+        trace.append("initialize")
+        raise RuntimeError("migration failed")
+
+    app = create_app(
+        cast(Any, object()),
+        cast(Any, object()),
+        {},
+        lifespan_resource=resource,
+        lifespan_initializers=(fail,),
+    )
+
+    with pytest.raises(RuntimeError, match="migration failed"):
+        async with app.router.lifespan_context(app):
+            raise AssertionError("failed initialization must prevent serving")
+
+    assert trace == ["open", "initialize", "close"]
 
 
 @pytest.mark.parametrize("amount", [9_007_199_254_740_992, -9_007_199_254_740_992])

@@ -1,5 +1,11 @@
 blank_issues_enabled: false
 contact_links:
+  - name: Review MasuGate or report a reproduction
+    url: https://github.com/masugate/masugate/blob/main/REVIEWING.md
+    about: Choose a bounded 15-, 30-, or 60-minute path and use its currently available reporting route.
+  - name: Support and contribution questions
+    url: https://github.com/masugate/masugate/blob/main/SUPPORT.md
+    about: Read the public and private routing guidance and initial-response target.
   - name: Private security or conduct report
     url: mailto:masugate.governance@gmail.com
     about: Do not disclose vulnerabilities or sensitive conduct reports in public issues.

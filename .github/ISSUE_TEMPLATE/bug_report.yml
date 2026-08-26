@@ -28,6 +28,6 @@ body:
     id: revision
     attributes:
       label: MasuGate version or commit
-      placeholder: "0.1.0 or commit SHA"
+      placeholder: "0.1.1 or commit SHA"
     validations:
       required: true
