@@ -212,6 +212,7 @@ class ViewRead:
     scope: str
     version: int
     latency_ms: float
+    evidence: dict[str, JsonValue] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

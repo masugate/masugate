@@ -834,6 +834,11 @@ def _view_read(value: object, path: str) -> ViewRead:
         scope=_string(_required(raw, "scope", path), f"{path}.scope"),
         version=version,
         latency_ms=latency_ms,
+        evidence=(
+            json_object(raw["evidence"], f"{path}.evidence")
+            if "evidence" in raw
+            else {}
+        ),
     )
 
 
